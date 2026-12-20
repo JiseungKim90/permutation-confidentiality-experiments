@@ -48,14 +48,14 @@ class BasicBlock(nn.Module):
 
 
 class _ResNetCIFAR(nn.Module):
-    def __init__(self, n):
+    def __init__(self, n, num_classes=10):
         super().__init__()
         self.conv1 = nn.Conv2d(3, 16, 3, padding=1, bias=False)
         self.bn1 = nn.BatchNorm2d(16)
         self.layer1 = self._make_layer(16, 16, n, 1)
         self.layer2 = self._make_layer(16, 32, n, 2)
         self.layer3 = self._make_layer(32, 64, n, 2)
-        self.fc = nn.Linear(64, 10)
+        self.fc = nn.Linear(64, int(num_classes))
 
     def _make_layer(self, in_ch, out_ch, n, stride):
         layers = [BasicBlock(in_ch, out_ch, stride)]
@@ -72,9 +72,43 @@ class _ResNetCIFAR(nn.Module):
         return self.fc(out)
 
 
+class ResNet20(_ResNetCIFAR):
+    def __init__(self, num_classes=10):
+        super().__init__(n=3, num_classes=num_classes)
+
+
+class ResNet32(_ResNetCIFAR):
+    def __init__(self, num_classes=10):
+        super().__init__(n=5, num_classes=num_classes)
+
+
+class ResNet44(_ResNetCIFAR):
+    def __init__(self, num_classes=10):
+        super().__init__(n=7, num_classes=num_classes)
+
+
 class ResNet56(_ResNetCIFAR):
-    def __init__(self):
-        super().__init__(n=9)
+    def __init__(self, num_classes=10):
+        super().__init__(n=9, num_classes=num_classes)
+
+
+CIFAR_RESNET_BLOCKS = {
+    "resnet20": 3,
+    "resnet32": 5,
+    "resnet44": 7,
+    "resnet56": 9,
+}
+
+
+def build_cifar_resnet(name, num_classes=10):
+    """Construct a supported CIFAR ResNet with an explicit output count."""
+    try:
+        n = CIFAR_RESNET_BLOCKS[str(name).lower()]
+    except KeyError as exc:
+        raise ValueError("unsupported CIFAR ResNet %r" % name) from exc
+    if int(num_classes) <= 0:
+        raise ValueError("num_classes must be positive")
+    return _ResNetCIFAR(n=n, num_classes=int(num_classes))
 
 
 # ---------------- copied from lib/attack.py of the artifact ----------------

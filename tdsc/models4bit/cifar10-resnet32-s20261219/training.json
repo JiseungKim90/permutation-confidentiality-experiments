@@ -1,0 +1,26 @@
+{
+  "accumulator_minimum_signed_bits": 14,
+  "accumulator_overflow_count": 0,
+  "exact_export_match": true,
+  "integer_model_json_sha256": "7f8dc69c3b701e24969569f393e6b7b9b45e869a276081f47d1f1682755cfb2d",
+  "integer_model_npz_sha256": "dc73603a94de2d87142a12e3e44d84506786a3641caa976720eb33dc68c22b1f",
+  "integer_test_accuracy": 85.81,
+  "model": "cifar10-resnet32-s20261219",
+  "source_checkpoint_sha256": "eca8d4ffc8797e6c5ec87ed7d59137edc63b6d5e9345a154851960559ab6eb1a",
+  "test_set_minimum_signed_bits": 12,
+  "test_set_overflow_count": 0,
+  "training_arguments": {
+    "accumulator_bits": 16,
+    "activation_bits": 4,
+    "architecture": "resnet32",
+    "batch_size": 256,
+    "dataset": "cifar10",
+    "epochs": 30,
+    "learning_rate": 0.0005,
+    "max_train_images": 0,
+    "monitor_test_images": 1000,
+    "schedule_epochs": 0,
+    "seed": 20261219,
+    "weight_bits": 4
+  }
+}

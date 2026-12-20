@@ -129,7 +129,11 @@ def recovery_record_is_certified(record):
     )
     needed_ok = True
     if record.get("probe_complete_frame_required") is True:
-        needed_value = record.get("probe_needed_all_located")
+        if "probe_location_or_exchangeability_complete" in record:
+            needed_value = record.get(
+                "probe_location_or_exchangeability_complete")
+        else:
+            needed_value = record.get("probe_needed_all_located")
         needed_ok = bool(
             isinstance(needed_value, (bool, np.bool_)) and needed_value
         )

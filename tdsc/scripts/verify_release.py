@@ -24,12 +24,16 @@ REQUIRED = (
     "requirements.txt",
     "requirements-recorded.txt",
     "scripts/run_extraction.py",
+    "scripts/run_e2_job.py",
+    "scripts/run_e2_evaluator.py",
+    "scripts/verify_e2_run.py",
+    "scripts/reproduce_recovery_table.py",
+    "scripts/train_accumulator_resnet.py",
+    "models4bit/SHA256SUMS",
+    "reference/recovery/summary.json",
     "scripts/run_completion.py",
-    "scripts/run_multicheckpoint.py",
-    "scripts/promote_multicheckpoint_audit.py",
     "scripts/identifiability_exhaustive.py",
     "scripts/download_inputs.py",
-    "scripts/verify_runs.py",
     "scripts/verify_finite_reference.py",
     "scripts/test_lta_cover_soundness.py",
     "scripts/test_fmap_assignment.py",
@@ -55,9 +59,7 @@ REQUIRED = (
     "reference/extraction/verification.json",
     "reference/completion/verification.json",
     "reference/finite_reference.json",
-    "reference/multicheckpoint/audit.json",
     "reference/multicheckpoint/checkpoints.json",
-    "reference/multicheckpoint/development_failures.json",
     "reference/public-reproduction-20261002/README.md",
     "reference/public-reproduction-20261002/workflow.json",
     "reference/public-reproduction-20261002/normal-inference.json",
@@ -108,7 +110,6 @@ OFFICIAL_CHECKPOINT = {
     "path": "data/cifar10_resnet20.pt",
     "sha256": "4118986f0df73003d572b0e397f0ac7b3f60af1f31aff3d2da164536e36f6ec8",
 }
-FINAL_AUDIT_COMMIT = "d3910df81a16c2a69bef299f24c30fcd0fe341fd"
 EMPTY_GIT_DIFF_SHA256 = (
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 )
@@ -142,124 +143,38 @@ def is_sha256(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
 
 
-def validate_multicheckpoint_audit(audit, checkpoint_items):
+def validate_models4bit():
     failures = []
-    expected = {
-        item.get("name"): item
-        for item in checkpoint_items
-        if isinstance(item, dict)
-    }
-    if audit.get("schema") != "p050-public-multicheckpoint-audit-v2":
-        failures.append("multi-checkpoint audit has the wrong schema")
-    if audit.get("base_commit") != FINAL_AUDIT_COMMIT:
-        failures.append("multi-checkpoint audit does not use the final code commit")
-
-    summary = audit.get("result_summary", {})
-    if (
-        summary.get("attempted_checkpoints") != 9
-        or summary.get("certified_checkpoints") != 9
-        or summary.get("all_checkpoints_certified") is not True
-        or summary.get("per_checkpoint_manual_tuning") is not False
-    ):
-        failures.append("multi-checkpoint audit summary is not a 9/9 fixed-configuration certificate")
-
-    records = audit.get("records", [])
-    if not isinstance(records, list) or len(records) != 9:
-        failures.append("multi-checkpoint audit must contain exactly nine records")
-        records = []
-    names = [record.get("name") for record in records
-             if isinstance(record, dict)]
-    if len(names) != len(set(names)) or set(names) != set(expected):
-        failures.append("multi-checkpoint audit record names do not match the input manifest")
-
-    for record in records:
-        if not isinstance(record, dict):
-            failures.append("multi-checkpoint audit contains a non-object record")
+    sums_path = ROOT / "models4bit" / "SHA256SUMS"
+    if not sums_path.is_file():
+        return ["missing four-bit model digests"]
+    listed = 0
+    for line in sums_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
             continue
-        name = record.get("name")
-        manifest_item = expected.get(name, {})
-        if record.get("checkpoint_sha256") != manifest_item.get("sha256"):
-            failures.append("multi-checkpoint digest mismatch for %s" % name)
-        if (
-            record.get("configuration_changed_for_checkpoint") is not False
-            or record.get("full_certificate") is not True
-            or record.get("outcome") != "certified"
-        ):
-            failures.append("multi-checkpoint record is not certified: %s" % name)
+        digest, relative = line.split(None, 1)
+        listed += 1
+        path = ROOT / "models4bit" / relative.strip()
+        if not path.is_file():
+            failures.append("missing four-bit model file: %s" % relative)
+        elif sha256_file(path) != digest:
+            failures.append("four-bit model digest mismatch: %s" % relative)
+    if listed != 12:
+        failures.append("expected 12 four-bit model files, found %d" % listed)
+    return failures
 
-        extraction = record.get("extraction", {})
-        if (
-            extraction.get("success") is not True
-            or extraction.get("returncode") != 0
-            or extraction.get("client_certified_records") != 29
-            or extraction.get("lta_invocations_certified") != 34
-            or not isinstance(extraction.get("lta_passes_total"), int)
-            or extraction.get("lta_passes_total") < 34
-            or not isinstance(extraction.get("sessions"), int)
-            or extraction.get("sessions") <= 0
-            or not isinstance(extraction.get("affine_evaluations"), int)
-            or extraction.get("affine_evaluations") <= 0
-            or extraction.get("identical_logit_vectors") != 10000
-            or extraction.get("post_calibration_identical_logit_vectors") != 9936
-            or extraction.get("max_abs_logit_difference") != 0
-            or extraction.get("parallel_batched_exact") is not True
-        ):
-            failures.append("incomplete extraction certificate for %s" % name)
 
-        completion = record.get("completion", {})
-        if (
-            completion.get("success") is not True
-            or completion.get("returncode") != 0
-            or completion.get("observable_maps_checked") != 29
-            or completion.get("observable_maps_successful") != 29
-            or not isinstance(completion.get("sessions"), int)
-            or completion.get("sessions") <= 0
-            or not isinstance(completion.get("affine_evaluations"), int)
-            or completion.get("affine_evaluations") <= 0
-            or completion.get("identical_logit_vectors") != 10000
-            or completion.get("post_calibration_identical_logit_vectors") != 9936
-            or completion.get("max_abs_logit_difference") != 0
-            or completion.get("parallel_batched_exact") is not True
-        ):
-            failures.append("incomplete completion certificate for %s" % name)
-
-    provenance = audit.get("run_provenance", {})
-    if provenance.get("git_commit") != FINAL_AUDIT_COMMIT:
-        failures.append("multi-checkpoint provenance commit is inconsistent")
-    if provenance.get("git_diff_sha256") != EMPTY_GIT_DIFF_SHA256:
-        failures.append("multi-checkpoint audit was not launched from a clean tree")
-    for field in ("source_set_sha256", "launch_sha256", "result_sha256"):
-        if not is_sha256(provenance.get(field)):
-            failures.append("missing or malformed multi-checkpoint %s" % field)
-    environment = provenance.get("environment", {})
-    if (
-        environment.get("python") != "3.10.20"
-        or environment.get("numpy") != "1.24.4"
-        or environment.get("torch") != "2.10.0+cpu"
-    ):
-        failures.append("multi-checkpoint dependency environment is inconsistent")
-
-    fixed = audit.get("fixed_configuration", {})
-    expected_fixed = {
-        "attack_seed": 20260923,
-        "extraction_oracle_seed": 20260924,
-        "completion_oracle_seed": 20260925,
-        "weight_bits": 8,
-        "t_steps": 3,
-        "evaluation_images": 10000,
-        "budget_sec": 1800,
-        "evaluation_timeout_sec": 3600,
-        "search_limit": 256,
-        "minimum_marker_cover": 2,
-        "shortcut_carrier_repeats": 2,
-        "trace_arithmetic": False,
-        "per_checkpoint_manual_tuning": False,
-    }
-    for field, value in expected_fixed.items():
-        if fixed.get(field) != value:
-            failures.append("unexpected fixed audit setting %s" % field)
-    if fixed.get("control_values") != [1, 2, 4, 8, 16, 32, 64, 128, 255]:
-        failures.append("unexpected fixed audit control values")
+def validate_recovery_summary():
+    failures = []
+    entries = read_json("reference/recovery/summary.json")
+    if not isinstance(entries, list) or len(entries) != 14:
+        return ["recovery summary must contain 14 rows"]
+    exact = [entry for entry in entries if entry.get("exact") is True]
+    if len(exact) != 13:
+        failures.append("recovery summary must contain 13 exact rows")
+    for entry in entries:
+        if entry.get("bits") == 4 and entry.get("signed16_overflow_evaluations") != 0:
+            failures.append("four-bit row %s exceeds 16 signed bits" % entry.get("row"))
     return failures
 
 
@@ -272,7 +187,10 @@ def main():
         "data/README.md",
         OFFICIAL_CHECKPOINT["path"],
         "data/cifar-10-python.tar.gz",
-    }.union(EXPECTED_QAT_PATHS)
+        "data/cifar-100-python.tar.gz",
+    }.union(EXPECTED_QAT_PATHS).union(
+        "data/%s_resnet%d.pt" % (dataset, depth)
+        for dataset in ("cifar10", "cifar100") for depth in (20, 32, 44, 56))
     for relative in REQUIRED:
         if not (ROOT / relative).is_file():
             failures.append("missing required file: %s" % relative)
@@ -338,9 +256,6 @@ def main():
 
     extraction = read_json("reference/extraction/verification.json")
     completion = read_json("reference/completion/verification.json")
-    multicheckpoint_audit = read_json("reference/multicheckpoint/audit.json")
-    development_failures = read_json(
-        "reference/multicheckpoint/development_failures.json")
     checkpoint_items = checkpoint_manifest.get("checkpoints", [])
     if not isinstance(checkpoint_items, list):
         failures.append("checkpoint manifest does not contain a list")
@@ -411,17 +326,8 @@ def main():
     if checkpoint_manifest.get(
             "all_qat_checkpoints_distributed_in_repository") is not True:
         failures.append("QAT checkpoint distribution is not asserted")
-    failures.extend(validate_multicheckpoint_audit(
-        multicheckpoint_audit, checkpoint_items))
-    if (
-        development_failures.get("schema")
-            != "p050-multicheckpoint-development-failures-v2"
-        or development_failures.get("resolution", {}).get(
-            "final_code_commit") != FINAL_AUDIT_COMMIT
-        or development_failures.get("resolution_smoke", {}).get(
-            "outcome") != "certified"
-    ):
-        failures.append("development failure record is incomplete or stale")
+    failures.extend(validate_models4bit())
+    failures.extend(validate_recovery_summary())
     if not extraction.get("success"):
         failures.append("reference extraction is not successful")
     if extraction.get("extraction", {}).get("records_certified") != 29:

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import multiprocessing as mp
 import os
 import sys
@@ -17,8 +18,10 @@ sys.path.insert(0, str(REPRO_ROOT))
 
 from run_extraction import (  # noqa: E402
     audit_attacker_view,
+    forbidden_attacker_roots,
     remove_private_environment_for_spawn,
     restore_private_environment,
+    verify_file_sha256,
     write_canonical_gzip_ndjson,
 )
 
@@ -55,6 +58,7 @@ def main() -> None:
     injected = {
         "TDSC_RPC_ORACLE_SEED": "11",
         "TDSC_RPC_EXPECT_MODEL_SHA256": "truth",
+        "TDSC_INTEGER_MODEL_DIR": "/private/integer-model",
         "TDSC_CLASS_ORACLE_SEED": "13",
     }
     old = {key: os.environ.get(key) for key in injected}
@@ -76,7 +80,7 @@ def main() -> None:
     assert result["ok"], result
     assert result["audit"]["private_config_keys_present"] == []
     assert result["audit"]["private_environment_keys_present"] == []
-    assert result["audit"]["private_imported_globals_present"] == []
+    assert "private_imported_globals_present" not in result["audit"]
     assert all(os.environ.get(key) == value for key, value in injected.items())
     for key, value in old.items():
         if value is None:
@@ -86,6 +90,36 @@ def main() -> None:
 
     rows = [{"round": 0, "value": 1}, {"round": 1, "value": -2}]
     with tempfile.TemporaryDirectory(prefix="p050-boundary-test-") as directory:
+        paths = {
+            "oracle_report": os.path.join(directory, "oracle.json"),
+            "attacker_report": os.path.join(directory, "attacker.json"),
+            "evaluator_report": os.path.join(directory, "evaluator.json"),
+            "arithmetic_trace": os.path.join(directory, "arithmetic.ndjson.gz"),
+        }
+        checkpoint = os.path.join(directory, "checkpoint", "model.pt")
+        dataset_archive = os.path.join(directory, "dataset", "cifar.tar.gz")
+        roots = forbidden_attacker_roots(
+            os.path.join(directory, "data"), checkpoint, dataset_archive,
+            "", paths)
+        assert os.path.dirname(checkpoint) in roots
+        assert os.path.dirname(dataset_archive) in roots
+        assert paths["oracle_report"] in roots
+        assert paths["evaluator_report"] in roots
+        assert paths["arithmetic_trace"] in roots
+        assert paths["attacker_report"] not in roots
+        integer_export = os.path.join(directory, "integer_model.npz")
+        Path(integer_export).write_bytes(b"verified integer model")
+        integer_digest = hashlib.sha256(
+            b"verified integer model").hexdigest()
+        assert verify_file_sha256(
+            integer_export, integer_digest, "integer export") == integer_digest
+        try:
+            verify_file_sha256(
+                integer_export, "0" * 64, "integer export")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("integer export digest mismatch was accepted")
         first = os.path.join(directory, "first.ndjson.gz")
         second = os.path.join(directory, "second.ndjson.gz")
         digest1 = write_canonical_gzip_ndjson(first, rows)

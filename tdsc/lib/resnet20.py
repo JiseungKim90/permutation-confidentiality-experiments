@@ -22,7 +22,13 @@ from .graph_oracle import RoundSpec
 from .models import fold_bn
 
 
-CIFAR10_RESNET20_SHA256 = "4118986f0df73003d572b0e397f0ac7b3f60af1f31aff3d2da164536e36f6ec8"
+CIFAR10_RESNET_SHA256 = {
+    "resnet20": "4118986f0df73003d572b0e397f0ac7b3f60af1f31aff3d2da164536e36f6ec8",
+    "resnet32": "ef93fc4d3ea83c08d75bfd6fc31af56047cfa241608c9ba3a1f6dc11cca20dd9",
+    "resnet44": "2a3cabcbd9a591071cab99c0bcb6aa4f9baf3f73a43e6c2f67aa3ac18342388d",
+    "resnet56": "187c023aee0c9cf3093a682d9447a538cbaf5489f7ae78a7df4edf2246ce380b",
+}
+CIFAR10_RESNET20_SHA256 = CIFAR10_RESNET_SHA256["resnet20"]
 
 
 def _flat(W):
@@ -31,16 +37,19 @@ def _flat(W):
     return W.reshape(W.shape[0], -1)
 
 
-def resnet20_float_params(model):
-    """Fold BatchNorm and return the float parameters of the whole network."""
+def resnet_float_params(model):
+    """Fold BatchNorm for a CIFAR ResNet with any blocks-per-stage count."""
     mods = dict(model.named_modules())
-    out = {"blocks": []}
+    stage_sizes = [len(getattr(model, "layer%d" % stage)) for stage in (1, 2, 3)]
+    if len(set(stage_sizes)) != 1 or not stage_sizes[0]:
+        raise ValueError("expected three nonempty CIFAR ResNet stages of equal depth")
+    out = {"blocks": [], "blocks_per_stage": int(stage_sizes[0])}
     w0 = mods["conv1"].weight.detach().numpy()
     W, b = fold_bn(model, "conv1", _flat(w0), np.zeros(w0.shape[0]))
     out["stem"] = {"name": "conv1", "W": W, "b": b,
                    "C_in": 3, "C_out": W.shape[0]}
     for stage in (1, 2, 3):
-        for idx in range(3):
+        for idx in range(stage_sizes[stage - 1]):
             pre = "layer%d.%d" % (stage, idx)
             w1 = mods[pre + ".conv1"].weight.detach().numpy()
             W1, b1 = fold_bn(model, pre + ".conv1", _flat(w1),
@@ -67,6 +76,11 @@ def resnet20_float_params(model):
     out["fc"] = {"name": "fc", "W": fc.weight.detach().numpy().astype(np.float64),
                  "b": fc.bias.detach().numpy().astype(np.float64)}
     return out
+
+
+def resnet20_float_params(model):
+    """Backward-compatible name for :func:`resnet_float_params`."""
+    return resnet_float_params(model)
 
 
 def _rep(a, slots):
@@ -104,8 +118,8 @@ class IntResNet20:
         return (out, acc) if return_acc_max else out
 
 
-def quantise_resnet20(model, w_bits, a_bits, calib_X, s_in=None, normalise=None):
-    """Quantise the folded network and calibrate the requantisation scalars.
+def quantise_resnet(model, w_bits, a_bits, calib_X, s_in=None, normalise=None):
+    """Quantise a folded CIFAR ResNet and calibrate requantisation scalars.
 
     normalise = (mean, std) folds a per-channel input normalisation into the stem.
     """
@@ -198,6 +212,14 @@ def quantise_resnet20(model, w_bits, a_bits, calib_X, s_in=None, normalise=None)
     info["accumulator_bits_calibration"] = int(acc).bit_length() + 1
     net = IntResNet20(stem, blocks, {"W": Wf, "b": bf}, A)
     return net, info
+
+
+def quantise_resnet20(model, w_bits, a_bits, calib_X, s_in=None, normalise=None):
+    """Backward-compatible ResNet-20 quantiser entry point."""
+    return quantise_resnet(model, w_bits, a_bits, calib_X, s_in, normalise)
+
+
+IntResNet = IntResNet20
 
 
 # ---------------------------------------------------------------- round graphs
@@ -337,15 +359,19 @@ def _standard_state_from_qat(sd):
     return out, conv_bias_absmax
 
 
-def load_resnet20_cifar10(path, expected_sha256=CIFAR10_RESNET20_SHA256):
-    """Load a digest-authenticated standard or public-QAT ResNet-20.
+def load_resnet_cifar(path, architecture="resnet20", expected_sha256=None,
+                       num_classes=10):
+    """Load a digest-authenticated standard CIFAR ResNet or ResNet-20 QAT model.
 
     The QAT wrapper stores fused convolution/BatchNorm parameters.  They are
     mapped losslessly back to ``_ResNetCIFAR`` before the journal simulator's
     unchanged post-training quantiser is applied.  The checkpoint's recorded
     input normalisation is returned as public metadata.
     """
-    from .models import _ResNetCIFAR
+    from .models import build_cifar_resnet
+    architecture = str(architecture).lower()
+    if not expected_sha256:
+        raise ValueError("expected_sha256 is required for %s" % architecture)
     checkpoint = load_verified_checkpoint(path, expected_sha256)
     sd = checkpoint
     if isinstance(checkpoint, dict) and "model" in checkpoint:
@@ -373,12 +399,23 @@ def load_resnet20_cifar10(path, expected_sha256=CIFAR10_RESNET20_SHA256):
     if not isinstance(sd, dict):
         raise ValueError("checkpoint does not contain a state dictionary")
     remap = {k.replace(".downsample.", ".shortcut."): v for k, v in sd.items()}
-    model = _ResNetCIFAR(n=3)
+    if checkpoint_format == "public-qat-wrapper" and architecture != "resnet20":
+        raise ValueError("public QAT wrapper conversion is only defined for resnet20")
+    model = build_cifar_resnet(architecture, num_classes=num_classes)
     missing, unexpected = model.load_state_dict(remap, strict=False)
+    incompatible_missing = [
+        key for key in missing if not key.endswith(".num_batches_tracked")]
+    if incompatible_missing or unexpected:
+        raise ValueError(
+            "checkpoint architecture mismatch for %s: missing=%r unexpected=%r"
+            % (architecture, incompatible_missing, list(unexpected)))
     if checkpoint_format == "public-qat-wrapper" and conv_bias_absmax != 0.0:
         raise ValueError("QAT checkpoint has nonzero convolution bias")
     model.eval()
     return model, {
+        "architecture": architecture,
+        "blocks_per_stage": len(model.layer1),
+        "num_classes": int(num_classes),
         "checkpoint_format": checkpoint_format,
         "checkpoint_sha256": str(expected_sha256).lower(),
         "missing_keys": list(missing),
@@ -387,6 +424,18 @@ def load_resnet20_cifar10(path, expected_sha256=CIFAR10_RESNET20_SHA256):
         "normalise_std": normalise_std,
         "conv_bias_absmax": conv_bias_absmax,
     }
+
+
+def load_resnet_cifar10(path, architecture="resnet20", expected_sha256=None):
+    """Backward-compatible 10-class CIFAR ResNet loader."""
+    return load_resnet_cifar(
+        path, architecture, expected_sha256, num_classes=10)
+
+
+def load_resnet20_cifar10(path, expected_sha256=CIFAR10_RESNET20_SHA256):
+    """Backward-compatible authenticated ResNet-20 loader."""
+    return load_resnet_cifar(
+        path, "resnet20", expected_sha256, num_classes=10)
 
 
 def fold_input_normalisation(fp, mean, std):

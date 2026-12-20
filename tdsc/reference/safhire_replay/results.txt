@@ -1,0 +1,5 @@
+# Intel Core i9-10940X, 16 Julia threads (cores 4-19), 2026-12-20
+heldout-r20-4 RESULT mode=clear sessions=139 rounds=2641 compared=1485 mismatched=0 max_abs_message=3531 fhe_seconds=0.0
+heldout-r20-4 RESULT mode=fhe sessions=139 rounds=2641 compared=1485 mismatched=0 max_abs_message=3531 fhe_seconds=2546.2
+dev-r20-4a RESULT mode=clear sessions=151 rounds=2321 compared=1263 mismatched=0 max_abs_message=1376 fhe_seconds=0.0
+dev-r20-4a RESULT mode=fhe sessions=151 rounds=2321 compared=1263 mismatched=0 max_abs_message=1376 fhe_seconds=2277.7

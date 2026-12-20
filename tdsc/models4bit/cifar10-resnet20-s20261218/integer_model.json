@@ -1,0 +1,79 @@
+{
+  "A": 15,
+  "blocks": [
+    {
+      "C_in": 16,
+      "C_out": 16,
+      "eta": 20.333333333333332,
+      "eta1": 8.466666666666667,
+      "name": "layer1.0",
+      "shortcut": "identity"
+    },
+    {
+      "C_in": 16,
+      "C_out": 16,
+      "eta": 29.333333333333332,
+      "eta1": 15.533333333333333,
+      "name": "layer1.1",
+      "shortcut": "identity"
+    },
+    {
+      "C_in": 16,
+      "C_out": 16,
+      "eta": 18.933333333333334,
+      "eta1": 19.133333333333333,
+      "name": "layer1.2",
+      "shortcut": "identity"
+    },
+    {
+      "C_in": 16,
+      "C_out": 32,
+      "eta": 22.866666666666667,
+      "eta1": 12.066666666666666,
+      "name": "layer2.0",
+      "shortcut": "conv"
+    },
+    {
+      "C_in": 32,
+      "C_out": 32,
+      "eta": 29.866666666666667,
+      "eta1": 17.2,
+      "name": "layer2.1",
+      "shortcut": "identity"
+    },
+    {
+      "C_in": 32,
+      "C_out": 32,
+      "eta": 45.6,
+      "eta1": 12.6,
+      "name": "layer2.2",
+      "shortcut": "identity"
+    },
+    {
+      "C_in": 32,
+      "C_out": 64,
+      "eta": 34.333333333333336,
+      "eta1": 22.0,
+      "name": "layer3.0",
+      "shortcut": "conv"
+    },
+    {
+      "C_in": 64,
+      "C_out": 64,
+      "eta": 21.266666666666666,
+      "eta1": 15.866666666666667,
+      "name": "layer3.1",
+      "shortcut": "identity"
+    },
+    {
+      "C_in": 64,
+      "C_out": 64,
+      "eta": 16.933333333333334,
+      "eta1": 15.2,
+      "name": "layer3.2",
+      "shortcut": "identity"
+    }
+  ],
+  "schema": "p050-recovered-int-resnet20-v1",
+  "stem_eta": 16.733333333333334
+}

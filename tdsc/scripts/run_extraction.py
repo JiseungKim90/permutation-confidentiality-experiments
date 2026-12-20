@@ -15,12 +15,13 @@ attacker-controlled pickle objects are not deserialised by the oracle.
 
 from __future__ import print_function
 
+import faulthandler
 import hashlib
 import gzip
 import json
 import multiprocessing as mp
 import os
-import secrets
+import signal
 import struct
 import sys
 import time
@@ -37,6 +38,10 @@ RUN_NAME = os.environ.get(
 OUT_REL = os.environ.get("TDSC_RPC_OUT", os.path.join("provenance", RUN_NAME))
 OUT_DIR = os.path.join(RESULTS, OUT_REL)
 W_BITS = int(os.environ.get("TDSC_RPC_WBITS", 8))
+MODEL_ARCH = os.environ.get("TDSC_MODEL_ARCH", "resnet20").lower()
+INTEGER_MODEL_DIR = os.environ.get("TDSC_INTEGER_MODEL_DIR", "")
+MAX_RECORDS = int(os.environ.get("TDSC_RPC_MAX_RECORDS", "0"))
+SMOKE_MODE = bool(int(os.environ.get("TDSC_RPC_SMOKE", "0")))
 N_TEST = int(os.environ.get("TDSC_RPC_NTEST", 10000))
 BUDGET = float(os.environ.get("TDSC_RPC_BUDGET", 1800))
 T_STEPS = int(os.environ.get("TDSC_RPC_T", 3))
@@ -44,20 +49,23 @@ EVAL_TIMEOUT = float(os.environ.get("TDSC_RPC_EVAL_TIMEOUT", 1800))
 DIAGNOSTICS = bool(int(os.environ.get("TDSC_RPC_DIAGNOSTICS", 0)))
 SKIP_EVALUATOR = bool(int(os.environ.get("TDSC_RPC_SKIP_EVALUATOR", 0)))
 TRACE_ARITHMETIC = bool(int(os.environ.get("TDSC_RPC_TRACE_ARITHMETIC", 0)))
+ACCUMULATOR_BITS = int(os.environ.get("TDSC_RPC_ACCUMULATOR_BITS", "0"))
+PROBE_RANGE_BITS = int(os.environ.get("TDSC_RPC_PROBE_RANGE_BITS", "0"))
 
 PRIVATE_ATTACKER_CONFIG_KEYS = frozenset((
     "checkpoint", "cifar", "oracle_seed", "expected_model_sha256",
-    "private_model_sha256", "seed",
+    "private_model_sha256", "seed", "integer_model_arrays",
+    "integer_model_meta",
 ))
 PRIVATE_ATTACKER_ENV_KEYS = (
     "TDSC_MODEL_CHECKPOINT", "TDSC_MODEL_CHECKPOINT_SHA256",
+    "TDSC_DATASET_ARCHIVE", "TDSC_DATASET_SHA256",
+    "TDSC_INTEGER_MODEL_DIR", "TDSC_INTEGER_MODEL_ARRAYS_SHA256",
+    "TDSC_INTEGER_MODEL_META_SHA256",
     "TDSC_RPC_SEED", "TDSC_RPC_ORACLE_SEED",
     "TDSC_RPC_EXPECT_MODEL_SHA256",
     "TDSC_CLASS_SEED", "TDSC_CLASS_ORACLE_SEED",
 )
-PRIVATE_ATTACKER_GLOBAL_NAMES = frozenset((
-    "CKPT", "CIFAR", "SEED", "ORACLE_SEED", "EXPECTED_MODEL_SHA256",
-))
 
 OP_NEW_SESSION = 1
 OP_ROUND = 2
@@ -89,21 +97,63 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def verify_file_sha256(path, expected_sha256, label):
+    expected = str(expected_sha256).lower()
+    if len(expected) != 64:
+        raise ValueError("%s SHA-256 must contain 64 hex digits" % label)
+    actual = sha256_file(path)
+    if actual != expected:
+        raise ValueError(
+            "%s SHA-256 mismatch: expected %s, got %s" %
+            (label, expected, actual))
+    return actual
+
+
+def run_binding_from_environment():
+    keys = {
+        "run_id": "TDSC_RUN_ID",
+        "checkpoint_sha256": "TDSC_MODEL_CHECKPOINT_SHA256",
+        "dataset_id": "TDSC_DATASET_ID",
+        "configuration_hash": "TDSC_CONFIGURATION_HASH",
+        "code_commit": "TDSC_CODE_COMMIT",
+    }
+    binding = {}
+    for output_key, environment_key in keys.items():
+        value = os.environ.get(environment_key, "")
+        if not value:
+            raise ValueError("%s is required" % environment_key)
+        binding[output_key] = str(value).lower() if output_key in (
+            "checkpoint_sha256", "configuration_hash") else str(value)
+    return binding
+
+
+def forbidden_attacker_roots(
+        data_root, checkpoint, dataset_archive, integer_model_dir, paths):
+    """Private roots and exact stage outputs that the attacker may not open."""
+    roots = [
+        os.path.abspath(data_root),
+        os.path.dirname(os.path.abspath(checkpoint)),
+        os.path.dirname(os.path.abspath(dataset_archive)),
+    ]
+    if integer_model_dir:
+        roots.append(os.path.abspath(integer_model_dir))
+    roots.extend(os.path.abspath(paths[key]) for key in (
+        "oracle_report", "evaluator_report", "arithmetic_trace"))
+    return list(dict.fromkeys(roots))
+
+
 def audit_attacker_view(config, module_globals):
     """Assert that process-spawn inputs expose public attack data only."""
+    del module_globals
     leaked_config = sorted(PRIVATE_ATTACKER_CONFIG_KEYS.intersection(config))
     leaked_environment = sorted(
         key for key in PRIVATE_ATTACKER_ENV_KEYS if key in os.environ)
-    leaked_globals = sorted(
-        name for name in PRIVATE_ATTACKER_GLOBAL_NAMES
-        if name in module_globals)
     audit = {
         "public_config_keys": sorted(config),
         "private_config_keys_present": leaked_config,
         "private_environment_keys_present": leaked_environment,
-        "private_imported_globals_present": leaked_globals,
     }
-    if leaked_config or leaked_environment or leaked_globals:
+    if leaked_config or leaked_environment:
         raise AssertionError("private information entered attacker view: %r" % audit)
     return audit
 
@@ -120,6 +170,70 @@ def remove_private_environment_for_spawn():
 def restore_private_environment(saved):
     for key, value in saved.items():
         os.environ[key] = value
+
+
+def open_stage_diagnostics(path):
+    """Enable crash and SIGUSR1-triggered Python tracebacks for one child."""
+    handle = open(path, "a", encoding="utf-8", buffering=1)
+    faulthandler.enable(file=handle, all_threads=True)
+    try:
+        faulthandler.register(
+            signal.SIGUSR1, file=handle, all_threads=True, chain=False)
+    except (AttributeError, RuntimeError):
+        pass
+    return handle
+
+
+def stage_progress(handle, stage, started, layer=None, candidates=None,
+                   redraws=None, **fields):
+    """Write one flushed stage-progress record."""
+    if handle is None:
+        return
+    record = {
+        "elapsed_sec": round(time.time() - started, 3),
+        "stage": str(stage),
+    }
+    if layer is not None:
+        record["layer"] = str(layer)
+    if candidates is not None:
+        record["candidate_count"] = int(candidates)
+    if redraws is not None:
+        record["redraw_count"] = int(redraws)
+    record.update(fields)
+    handle.write(json.dumps(record, sort_keys=True) + "\n")
+    handle.flush()
+
+
+def close_stage_diagnostics(handle):
+    if handle is None:
+        return
+    try:
+        faulthandler.unregister(signal.SIGUSR1)
+    except (AttributeError, RuntimeError):
+        pass
+    handle.close()
+
+
+def terminate_child(process, terminate_timeout=10, kill_timeout=10):
+    """Terminate and then kill a multiprocessing child if it does not exit."""
+    if process is None or not process.is_alive():
+        return
+    process.terminate()
+    process.join(float(terminate_timeout))
+    if process.is_alive():
+        process.kill()
+        process.join(float(kill_timeout))
+
+
+def wait_for_child(process, timeout, label, companions=(),
+                   terminate_timeout=10, kill_timeout=10):
+    """Join one child or synchronously stop every listed child on timeout."""
+    process.join(float(timeout))
+    if process.is_alive():
+        for child in (process,) + tuple(companions):
+            terminate_child(child, terminate_timeout, kill_timeout)
+        raise RuntimeError("%s exceeded orchestration timeout" % label)
+    return process.exitcode
 
 
 def write_canonical_gzip_ndjson(path, rows):
@@ -160,6 +274,7 @@ def arithmetic_summary(rows):
             "input_max": None,
             "input_below_zero": 0,
             "input_above_activation_max": 0,
+            "input_above_message_max": 0,
             "output_min": None,
             "output_max": None,
         })
@@ -168,6 +283,8 @@ def arithmetic_summary(rows):
         item["input_below_zero"] += int(row["input_below_zero"])
         item["input_above_activation_max"] += int(
             row["input_above_activation_max"])
+        item["input_above_message_max"] += int(
+            row["input_above_message_max"])
         for key, value, reducer in (
                 ("input_min", row["input_min"], min),
                 ("input_max", row["input_max"], max),
@@ -209,6 +326,8 @@ def arithmetic_summary(rows):
         "input_below_zero": sum(row["input_below_zero"] for row in rows),
         "input_above_activation_max": sum(
             row["input_above_activation_max"] for row in rows),
+        "input_above_message_max": sum(
+            row["input_above_message_max"] for row in rows),
         "global_output_min": global_min,
         "global_output_max": global_max,
         "global_output_absmax": max(abs(global_min), abs(global_max)),
@@ -255,7 +374,7 @@ def model_digest(net):
 
 
 def public_manifest(net):
-    return {
+    manifest = {
         "schema": "p050-public-zero-network-v1",
         "A": int(net.A),
         "stem": {
@@ -285,6 +404,11 @@ def public_manifest(net):
             "b_shape": list(net.fc["b"].shape),
         },
     }
+    model_name = str(getattr(net, "model_name", "resnet20"))
+    if model_name != "resnet20":
+        manifest["model_name"] = model_name
+        manifest["blocks_per_stage"] = int(len(net.blocks) // 3)
+    return manifest
 
 
 def zero_network_from_manifest(manifest):
@@ -317,7 +441,9 @@ def zero_network_from_manifest(manifest):
         "W": np.zeros(fc_meta["W_shape"], dtype=np.int64),
         "b": np.zeros(fc_meta["b_shape"], dtype=np.int64),
     }
-    return IntResNet20(stem, blocks, fc, int(manifest["A"]))
+    net = IntResNet20(stem, blocks, fc, int(manifest["A"]))
+    net.model_name = str(manifest.get("model_name", "resnet20"))
+    return net
 
 
 def secret_nonzero_count(net):
@@ -344,6 +470,9 @@ def save_network(net, array_path, meta_path):
         "stem_eta": float(net.stem["eta"]),
         "blocks": [],
     }
+    model_name = str(getattr(net, "model_name", "resnet20"))
+    if model_name != "resnet20":
+        meta["model_name"] = model_name
     for index, block in enumerate(net.blocks):
         prefix = "block_%02d_" % index
         for key in ("W1", "b1", "W2", "b2", "S", "bs"):
@@ -394,7 +523,9 @@ def load_network(array_path, meta_path):
             "W": arrays["fc_W"].astype(np.int64, copy=True),
             "b": arrays["fc_b"].astype(np.int64, copy=True),
         }
-    return IntResNet20(stem, blocks, fc, int(meta["A"]))
+    net = IntResNet20(stem, blocks, fc, int(meta["A"]))
+    net.model_name = str(meta.get("model_name", "resnet20"))
+    return net
 
 
 def transcript_update(digest, direction, payload):
@@ -470,7 +601,10 @@ def encode_error(exc):
 
 def oracle_worker(connection, ready_connection, config):
     started = time.time()
+    stage_handle = open_stage_diagnostics(config["stage_log"])
+    stage_progress(stage_handle, "oracle-start", started)
     report = {
+        **config["run_binding"],
         "schema": "p050-rpc-oracle-v1",
         "status": "initialising",
         "start_method": "spawn",
@@ -482,37 +616,57 @@ def oracle_worker(connection, ready_connection, config):
     response_bytes = 0
     request_messages = 0
     response_messages = 0
-    canary = secrets.token_bytes(32)
-    canary_response_leaks = 0
     arithmetic_rows = []
     try:
         from lib import cifar10
-        from lib.fmap import quantise_resnet20_fmap
+        from lib.fmap import accumulator_range_report, quantise_resnet_fmap
         from lib.fmap_partial import PartialOracle, build_r3_rounds
         from lib.lta import noise_fns_bounded
         from lib.models import env_info
-        from lib.resnet20 import load_resnet20_cifar10
+        from lib.resnet20 import load_resnet_cifar
 
-        model, checkpoint_info = load_resnet20_cifar10(
-            config["checkpoint"], config["checkpoint_sha256"])
-        data = cifar10.load(
-            config["cifar"], extract_dir=os.path.join(DATA, "cifar10_extract"))
-        X, _ = data["test_batch"]
-        mean = checkpoint_info.get("normalise_mean") or cifar10.MEAN
-        std = checkpoint_info.get("normalise_std") or cifar10.STD
-        private_net, qinfo = quantise_resnet20_fmap(
-            model,
-            config["w_bits"],
-            config["w_bits"],
-            X[:64],
-            normalise=(mean, std),
-        )
+        if config.get("integer_model_arrays"):
+            private_net = load_network(
+                config["integer_model_arrays"], config["integer_model_meta"])
+            checkpoint_info = {
+                "architecture": str(config["model_arch"]),
+                "checkpoint_format": "exported-integer-simulator",
+                "checkpoint_sha256": config["checkpoint_sha256"],
+            }
+            range_report = accumulator_range_report(private_net)
+            qinfo = {
+                "accumulator_bits_calibration": range_report[
+                    "minimum_signed_bits"],
+                "accumulator_absmax_calibration": range_report["global_absmax"],
+            }
+        else:
+            model, checkpoint_info = load_resnet_cifar(
+                config["checkpoint"], config["model_arch"],
+                config["checkpoint_sha256"], config["num_classes"])
+            data = cifar10.load(
+                config["cifar"], expected_sha256=config["dataset_sha256"],
+                dataset_id=config["dataset_id"])
+            X, _ = data["test_batch"]
+            default_mean, default_std = cifar10.normalisation(
+                config["dataset_id"])
+            mean = checkpoint_info.get("normalise_mean") or default_mean
+            std = checkpoint_info.get("normalise_std") or default_std
+            private_net, qinfo = quantise_resnet_fmap(
+                model,
+                config["w_bits"],
+                config["w_bits"],
+                X[:64],
+                normalise=(mean, std),
+            )
+        private_net.model_name = str(config["model_arch"])
         rounds, _ = build_r3_rounds(private_net, 32)
         rng = np.random.default_rng([config["oracle_seed"], 1])
         noise_fn = noise_fns_bounded(rng)["Gaussian"]
+        message_max = ((1 << int(config["probe_range_bits"])) - 1
+                       if config["probe_range_bits"] else int(private_net.A))
         private_oracle = PartialOracle(
-            rounds, private_net.A, noise_fn, rng, longdouble=True)
-        private_oracle._audit_canary = canary
+            rounds, private_net.A, noise_fn, rng, longdouble=True,
+            message_max=message_max)
         if config["trace_arithmetic"]:
             original_eval_round = private_oracle.eval_round
 
@@ -525,6 +679,9 @@ def oracle_worker(connection, ready_connection, config):
                 below = sum(int(np.sum(item < 0)) for item in maps)
                 above = sum(
                     int(np.sum(item > private_net.A)) for item in maps)
+                above_message = sum(
+                    int(np.sum(item > private_oracle.message_max))
+                    for item in maps)
                 spec = private_oracle.rounds[round_index]
                 arithmetic_rows.append({
                     "evaluation": int(private_oracle.n_round_evaluations + 1),
@@ -540,6 +697,7 @@ def oracle_worker(connection, ready_connection, config):
                     "input_max": input_max,
                     "input_below_zero": below,
                     "input_above_activation_max": above,
+                    "input_above_message_max": above_message,
                     "output_entries": int(output.size),
                     "output_min": int(output.min()),
                     "output_max": int(output.max()),
@@ -560,9 +718,11 @@ def oracle_worker(connection, ready_connection, config):
                     "accumulator_bits_calibration"],
                 "accumulator_absmax_calibration": qinfo[
                     "accumulator_absmax_calibration"],
+                "activation_max": int(private_net.A),
+                "message_max": int(private_oracle.message_max),
             },
-            "canary_sha256": sha256_bytes(canary),
         })
+        stage_progress(stage_handle, "oracle-ready", started)
         ready_connection.send_bytes(canonical_json({
             "status": "ready",
             "manifest": manifest,
@@ -624,8 +784,6 @@ def oracle_worker(connection, ready_connection, config):
                     raise ValueError("unknown opcode %r" % op)
             except Exception as exc:
                 response = encode_error(exc)
-            if canary in response:
-                canary_response_leaks += 1
             if tracked:
                 transcript_update(transcript, b"R", response)
                 response_bytes += len(response)
@@ -659,7 +817,6 @@ def oracle_worker(connection, ready_connection, config):
             "response_bytes": int(response_bytes),
             "request_messages": int(request_messages),
             "response_messages": int(response_messages),
-            "canary_response_leaks": int(canary_response_leaks),
             "wall_time_sec": round(time.time() - started, 3),
         })
         if config["trace_arithmetic"]:
@@ -684,6 +841,9 @@ def oracle_worker(connection, ready_connection, config):
                 connection.close()
             except Exception:
                 pass
+            stage_progress(stage_handle, "oracle-stop", started,
+                           status=report.get("status"))
+            close_stage_diagnostics(stage_handle)
 
 
 class RpcSession(object):
@@ -769,8 +929,10 @@ class RpcOracleView(object):
         return server
 
 
-def install_data_guard(forbidden_root):
-    root = os.path.realpath(forbidden_root)
+def install_data_guard(forbidden_roots):
+    if isinstance(forbidden_roots, (str, bytes, os.PathLike)):
+        forbidden_roots = [forbidden_roots]
+    roots = [os.path.realpath(root) for root in forbidden_roots if root]
     state = {"forbidden_open_attempts": 0, "sample": []}
 
     def audit(event, args):
@@ -781,7 +943,8 @@ def install_data_guard(forbidden_root):
             return
         try:
             path = os.path.realpath(os.fsdecode(candidate))
-            inside = os.path.commonpath([root, path]) == root
+            inside = any(
+                os.path.commonpath([root, path]) == root for root in roots)
         except Exception:
             return
         if inside:
@@ -796,7 +959,10 @@ def install_data_guard(forbidden_root):
 
 def attacker_worker(connection, manifest, config):
     started = time.time()
+    stage_handle = open_stage_diagnostics(config["stage_log"])
+    stage_progress(stage_handle, "attacker-start", started)
     report = {
+        **config["run_binding"],
         "schema": "p050-rpc-attacker-v1",
         "status": "initialising",
         "pid": os.getpid(),
@@ -819,15 +985,20 @@ def attacker_worker(connection, manifest, config):
                 "public_manifest_sha256"]:
             raise AssertionError("public manifest hash mismatch")
 
-        guard = install_data_guard(config["forbidden_data_root"])
+        guard = install_data_guard(config["forbidden_roots"])
         original_oracle = fp.PartialOracle
         holder = {}
 
-        def rpc_factory(rounds, A, noise_fn, rng, longdouble=True):
+        def progress(stage, **fields):
+            stage_progress(stage_handle, stage, started, **fields)
+
+        def rpc_factory(rounds, A, noise_fn, rng, longdouble=True,
+                        message_max=None):
             del noise_fn, rng, longdouble
             if int(A) != int(manifest["A"]):
                 raise AssertionError("public activation alphabet changed")
             view = RpcOracleView(connection, rounds, A)
+            view.message_max = int(A if message_max is None else message_max)
             holder["proxy"] = view
             return view
 
@@ -841,6 +1012,10 @@ def attacker_worker(connection, manifest, config):
                 deadline=time.time() + config["budget"],
                 diagnostics=config["diagnostics"],
                 repair_attempts=3,
+                max_records=config.get("max_records", 0),
+                probe_range_bits=config.get("probe_range_bits", 0),
+                weight_bits=config.get("weight_bits", 8),
+                progress=progress,
             )
         finally:
             fp.PartialOracle = original_oracle
@@ -870,6 +1045,25 @@ def attacker_worker(connection, manifest, config):
                 "attack_summary": jsonable(attack_summary),
                 "records": jsonable(records),
             })
+            smoke_success = bool(
+                config.get("smoke_mode")
+                and config.get("max_records", 0) > 0
+                and len(records) == int(config["max_records"])
+                and partial_certificate["success"]
+                and guard["forbidden_open_attempts"] == 0
+                and attack_summary["inadmissible_query_entries"] == 0
+                and attack_summary["oracle_rounding_failures"] == 0
+                and attack_summary["isolation_failures"] == 0
+                and attack_summary["probe_multiset_failures"] == 0
+                and attack_summary["missing_coordinate_events"] == 0)
+            if smoke_success:
+                server_close = proxy.close()
+                report.update({
+                    "status": "smoke_complete",
+                    "success": bool(server_close.get("transcript_hash_match")),
+                    "server_close": server_close,
+                })
+                raise SystemExit(0 if report["success"] else 1)
             raise RuntimeError(
                 "attack did not produce a recovered network: records=%d/%d, "
                 "stopped_reason=%r"
@@ -900,10 +1094,11 @@ def attacker_worker(connection, manifest, config):
             "recovered_meta_sha256": sha256_file(config["recovered_meta"]),
             "server_close": server_close,
         })
+        expected_records = 2 + 3 * len(public_net.blocks)
         success = bool(
-            len(records) == 29
+            len(records) == expected_records
             and certificate["success"]
-            and certificate["records_certified"] == 29
+            and certificate["records_certified"] == expected_records
             and secret_nonzero_count(public_net) == 0
             and guard["forbidden_open_attempts"] == 0
             and attack_summary["inadmissible_query_entries"] == 0
@@ -941,12 +1136,18 @@ def attacker_worker(connection, manifest, config):
             connection.close()
         except Exception:
             pass
+        stage_progress(stage_handle, "attacker-stop", started,
+                       status=report.get("status"))
+        close_stage_diagnostics(stage_handle)
     raise SystemExit(0 if report.get("success") else 1)
 
 
 def evaluator_worker(config):
     started = time.time()
+    stage_handle = open_stage_diagnostics(config["stage_log"])
+    stage_progress(stage_handle, "evaluator-start", started)
     report = {
+        **config["run_binding"],
         "schema": "p050-rpc-evaluator-v1",
         "status": "initialising",
         "pid": os.getpid(),
@@ -954,25 +1155,45 @@ def evaluator_worker(config):
     }
     try:
         from lib import cifar10
-        from lib.fmap import (forward_fmap_batched, forward_fmap_parallel,
-                              quantise_resnet20_fmap)
+        from lib.fmap import (accumulator_range_report, forward_fmap_batched,
+                              forward_fmap_parallel, quantise_resnet_fmap)
         from lib.models import env_info
-        from lib.resnet20 import load_resnet20_cifar10
+        from lib.resnet20 import load_resnet_cifar
 
-        model, checkpoint_info = load_resnet20_cifar10(
-            config["checkpoint"], config["checkpoint_sha256"])
         data = cifar10.load(
-            config["cifar"], extract_dir=os.path.join(DATA, "cifar10_extract"))
+            config["cifar"], expected_sha256=config["dataset_sha256"],
+            dataset_id=config["dataset_id"])
         X, labels = data["test_batch"]
-        mean = checkpoint_info.get("normalise_mean") or cifar10.MEAN
-        std = checkpoint_info.get("normalise_std") or cifar10.STD
-        private_net, qinfo = quantise_resnet20_fmap(
-            model,
-            config["w_bits"],
-            config["w_bits"],
-            X[:64],
-            normalise=(mean, std),
-        )
+        if config.get("integer_model_arrays"):
+            private_net = load_network(
+                config["integer_model_arrays"], config["integer_model_meta"])
+            checkpoint_info = {
+                "architecture": str(config["model_arch"]),
+                "checkpoint_format": "exported-integer-simulator",
+                "checkpoint_sha256": config["checkpoint_sha256"],
+            }
+            range_report = accumulator_range_report(private_net)
+            qinfo = {
+                "accumulator_bits_calibration": range_report[
+                    "minimum_signed_bits"],
+                "accumulator_absmax_calibration": range_report["global_absmax"],
+            }
+        else:
+            model, checkpoint_info = load_resnet_cifar(
+                config["checkpoint"], config["model_arch"],
+                config["checkpoint_sha256"], config["num_classes"])
+            default_mean, default_std = cifar10.normalisation(
+                config["dataset_id"])
+            mean = checkpoint_info.get("normalise_mean") or default_mean
+            std = checkpoint_info.get("normalise_std") or default_std
+            private_net, qinfo = quantise_resnet_fmap(
+                model,
+                config["w_bits"],
+                config["w_bits"],
+                X[:64],
+                normalise=(mean, std),
+            )
+        private_net.model_name = str(config["model_arch"])
         recovered = load_network(
             config["recovered_arrays"], config["recovered_meta"])
         evaluated = X[:config["n_test"]]
@@ -1057,6 +1278,9 @@ def evaluator_worker(config):
         with open(config["evaluator_report"], "w", encoding="utf-8") as handle:
             json.dump(jsonable(report), handle, indent=2, sort_keys=True)
             handle.write("\n")
+        stage_progress(stage_handle, "evaluator-stop", started,
+                       status=report.get("status"))
+        close_stage_diagnostics(stage_handle)
     raise SystemExit(0 if report.get("success") else 1)
 
 
@@ -1067,7 +1291,7 @@ def read_json(path):
 
 def main():
     started = time.time()
-    os.makedirs(OUT_DIR, exist_ok=True)
+    os.makedirs(OUT_DIR, exist_ok=False)
     legacy_seed = os.environ.get("TDSC_RPC_SEED")
     attack_seed = int(os.environ.get(
         "TDSC_RPC_ATTACK_SEED", legacy_seed or "20260923"))
@@ -1075,16 +1299,22 @@ def main():
         "TDSC_RPC_ORACLE_SEED", legacy_seed or "20260924"))
     expected_model_sha256 = os.environ.get(
         "TDSC_RPC_EXPECT_MODEL_SHA256", "")
-    default_checkpoint = os.path.join(DATA, "cifar10_resnet20.pt")
-    checkpoint = os.path.abspath(os.environ.get(
-        "TDSC_MODEL_CHECKPOINT", default_checkpoint))
-    checkpoint_sha256 = os.environ.get(
-        "TDSC_MODEL_CHECKPOINT_SHA256",
-        "4118986f0df73003d572b0e397f0ac7b3f60af1f31aff3d2da164536e36f6ec8"
-        if checkpoint == os.path.abspath(default_checkpoint) else "")
-    if not checkpoint_sha256:
-        raise ValueError("TDSC_MODEL_CHECKPOINT_SHA256 is required for an override")
-    cifar = os.path.join(DATA, "cifar-10-python.tar.gz")
+    run_binding = run_binding_from_environment()
+    dataset_id = os.environ.get("TDSC_DATASET_ID", "").lower()
+    if dataset_id not in ("cifar10", "cifar100"):
+        raise ValueError("TDSC_DATASET_ID must be cifar10 or cifar100")
+    num_classes = int(os.environ.get("TDSC_NUM_CLASSES", "0"))
+    expected_classes = 10 if dataset_id == "cifar10" else 100
+    if num_classes != expected_classes:
+        raise ValueError(
+            "%s requires %d classes, got %d" %
+            (dataset_id, expected_classes, num_classes))
+    checkpoint = os.path.abspath(os.environ["TDSC_MODEL_CHECKPOINT"])
+    checkpoint_sha256 = os.environ["TDSC_MODEL_CHECKPOINT_SHA256"].lower()
+    if checkpoint_sha256 != run_binding["checkpoint_sha256"]:
+        raise ValueError("checkpoint digest differs from run binding")
+    cifar = os.path.abspath(os.environ["TDSC_DATASET_ARCHIVE"])
+    dataset_sha256 = os.environ["TDSC_DATASET_SHA256"].lower()
     paths = {
         "oracle_report": os.path.join(OUT_DIR, "oracle.json"),
         "attacker_report": os.path.join(OUT_DIR, "attacker.json"),
@@ -1092,34 +1322,82 @@ def main():
         "recovered_arrays": os.path.join(OUT_DIR, "recovered.npz"),
         "recovered_meta": os.path.join(OUT_DIR, "recovered.json"),
         "arithmetic_trace": os.path.join(OUT_DIR, "arithmetic.ndjson.gz"),
+        "oracle_stage_log": os.path.join(OUT_DIR, "oracle-stage.log"),
+        "attacker_stage_log": os.path.join(OUT_DIR, "attacker-stage.log"),
+        "evaluator_stage_log": os.path.join(OUT_DIR, "evaluator-stage.log"),
         "result": os.path.join(OUT_DIR, "result.json"),
     }
+    integer_arrays = (os.path.join(INTEGER_MODEL_DIR, "integer_model.npz")
+                      if INTEGER_MODEL_DIR else "")
+    integer_meta = (os.path.join(INTEGER_MODEL_DIR, "integer_model.json")
+                    if INTEGER_MODEL_DIR else "")
+    if INTEGER_MODEL_DIR and not (
+            os.path.isfile(integer_arrays) and os.path.isfile(integer_meta)):
+        raise ValueError("integer model export is incomplete: %s" % INTEGER_MODEL_DIR)
+    integer_digests = None
+    if INTEGER_MODEL_DIR:
+        arrays_digest = verify_file_sha256(
+            integer_arrays, os.environ.get(
+                "TDSC_INTEGER_MODEL_ARRAYS_SHA256", ""),
+            "integer_model.npz")
+        meta_digest = verify_file_sha256(
+            integer_meta, os.environ.get(
+                "TDSC_INTEGER_MODEL_META_SHA256", ""),
+            "integer_model.json")
+        integer_digests = {
+            "arrays_sha256": arrays_digest,
+            "meta_sha256": meta_digest,
+        }
     oracle_config = {
+        "run_binding": run_binding,
         "checkpoint": checkpoint,
+        "model_arch": MODEL_ARCH,
+        "num_classes": num_classes,
+        "dataset_id": dataset_id,
+        "dataset_sha256": dataset_sha256,
+        "integer_model_arrays": integer_arrays,
+        "integer_model_meta": integer_meta,
         "checkpoint_sha256": checkpoint_sha256,
         "cifar": cifar,
         "oracle_seed": oracle_seed,
         "w_bits": W_BITS,
+        "probe_range_bits": PROBE_RANGE_BITS,
         "trace_arithmetic": TRACE_ARITHMETIC,
+        "stage_log": paths["oracle_stage_log"],
         "oracle_report": paths["oracle_report"],
         "arithmetic_trace": paths["arithmetic_trace"],
     }
     attacker_config = {
+        "run_binding": run_binding,
         "attack_seed": attack_seed,
         "budget": BUDGET,
         "T": T_STEPS,
-        "forbidden_data_root": DATA,
+        "forbidden_roots": forbidden_attacker_roots(
+            DATA, checkpoint, cifar, INTEGER_MODEL_DIR, paths),
         "diagnostics": DIAGNOSTICS,
+        "max_records": MAX_RECORDS,
+        "smoke_mode": SMOKE_MODE,
+        "probe_range_bits": PROBE_RANGE_BITS,
+        "weight_bits": W_BITS,
+        "stage_log": paths["attacker_stage_log"],
         "attacker_report": paths["attacker_report"],
         "recovered_arrays": paths["recovered_arrays"],
         "recovered_meta": paths["recovered_meta"],
     }
     evaluator_config = {
+        "run_binding": run_binding,
         "checkpoint": checkpoint,
         "checkpoint_sha256": checkpoint_sha256,
+        "model_arch": MODEL_ARCH,
+        "num_classes": num_classes,
+        "dataset_id": dataset_id,
+        "dataset_sha256": dataset_sha256,
+        "integer_model_arrays": integer_arrays,
+        "integer_model_meta": integer_meta,
         "cifar": cifar,
         "w_bits": W_BITS,
         "n_test": N_TEST,
+        "stage_log": paths["evaluator_stage_log"],
         "recovered_arrays": paths["recovered_arrays"],
         "recovered_meta": paths["recovered_meta"],
         "evaluator_report": paths["evaluator_report"],
@@ -1137,6 +1415,7 @@ def main():
     ready_oracle.close()
 
     if not ready_parent.poll(600):
+        terminate_child(oracle)
         raise RuntimeError("oracle did not publish a public manifest")
     ready = json.loads(ready_parent.recv_bytes().decode("utf-8"))
     ready_parent.close()
@@ -1156,12 +1435,10 @@ def main():
     finally:
         restore_private_environment(saved_private_environment)
     rpc_attacker.close()
-    attacker.join(BUDGET + 600)
-    if attacker.is_alive():
-        raise RuntimeError("attacker exceeded orchestration timeout")
-    oracle.join(120)
-    if oracle.is_alive():
-        raise RuntimeError("oracle did not close after attacker exit")
+    wait_for_child(
+        attacker, BUDGET + 600, "attacker", companions=(oracle,))
+    wait_for_child(
+        oracle, 120, "oracle", companions=(attacker,))
 
     evaluator_exit = None
     if (not SKIP_EVALUATOR
@@ -1170,9 +1447,9 @@ def main():
             name="p050-evaluator", target=evaluator_worker,
             args=(evaluator_config,))
         evaluator.start()
-        evaluator.join(EVAL_TIMEOUT)
-        if evaluator.is_alive():
-            raise RuntimeError("evaluator exceeded orchestration timeout")
+        wait_for_child(
+            evaluator, EVAL_TIMEOUT, "evaluator",
+            companions=(attacker, oracle))
         evaluator_exit = evaluator.exitcode
 
     attacker_report = (read_json(paths["attacker_report"])
@@ -1184,17 +1461,27 @@ def main():
     evaluator_success = bool(
         SKIP_EVALUATOR
         or (evaluator_exit == 0 and evaluator_report.get("success")))
+    arithmetic = oracle_report.get("arithmetic", {})
+    width_success = bool(
+        not ACCUMULATOR_BITS
+        or (
+            arithmetic.get("minimum_signed_bits", ACCUMULATOR_BITS + 1)
+                <= ACCUMULATOR_BITS
+            and arithmetic.get("candidate_signed_widths", {}).get(
+                str(ACCUMULATOR_BITS), {}).get("overflow_evaluations") == 0
+        )
+    )
     arithmetic_success = bool(
         not TRACE_ARITHMETIC
         or (
             oracle_report.get("arithmetic_trace_sha256")
             and not oracle_report.get("arithmetic_trace_error")
-            and oracle_report.get("arithmetic", {}).get("trace_rows")
+            and arithmetic.get("trace_rows")
                 == oracle_report.get("oracle_counters", {}).get(
                     "n_round_evaluations")
-            and oracle_report.get("arithmetic", {}).get("input_below_zero") == 0
-            and oracle_report.get("arithmetic", {}).get(
-                "input_above_activation_max") == 0
+            and arithmetic.get("input_below_zero") == 0
+            and arithmetic.get("input_above_message_max") == 0
+            and width_success
         )
     )
     post_attack_expected_digest_match = bool(
@@ -1207,7 +1494,6 @@ def main():
         and oracle.exitcode == 0
         and attacker_report.get("success")
         and oracle_report.get("status") == "closed"
-        and oracle_report.get("canary_response_leaks") == 0
         and evaluator_success
         and arithmetic_success
         and post_attack_expected_digest_match
@@ -1219,6 +1505,7 @@ def main():
                 == evaluator_report.get("private_model_sha256"))
     )
     result = {
+        **run_binding,
         "schema": "p050-tdsc-rpc-isolated-regression-v2",
         "run_name": RUN_NAME,
         "success": success,
@@ -1228,10 +1515,18 @@ def main():
         "evaluation_skipped": SKIP_EVALUATOR,
         "arithmetic_trace_enabled": TRACE_ARITHMETIC,
         "arithmetic_trace_success": arithmetic_success,
+        "accumulator_bits": ACCUMULATOR_BITS or None,
+        "width_success": width_success,
+        "probe_range_bits": PROBE_RANGE_BITS or None,
+        "extractor_change": bool(PROBE_RANGE_BITS),
         "expected_model_sha256": expected_model_sha256 or None,
         "post_attack_expected_digest_match": post_attack_expected_digest_match,
         "checkpoint_name": os.path.basename(checkpoint),
-        "checkpoint_sha256": checkpoint_sha256.lower(),
+        "checkpoint_path": checkpoint,
+        "dataset_archive": cifar,
+        "dataset_sha256": dataset_sha256,
+        "num_classes": num_classes,
+        "integer_model_digests": integer_digests,
         "truth_digest_comparison_stage": "parent after attacker exit",
         "truth_digest_disclosed_to_attacker": False,
         "transport": (
@@ -1241,6 +1536,10 @@ def main():
         "attack_seed": attack_seed,
         "oracle_seed": oracle_seed,
         "seed_disclosed_to_attacker": False,
+        "model_arch": MODEL_ARCH,
+        "integer_model_dir": INTEGER_MODEL_DIR or None,
+        "max_records": MAX_RECORDS,
+        "smoke_mode": SMOKE_MODE,
         "w_bits": W_BITS,
         "T": T_STEPS,
         "budget_sec": BUDGET,

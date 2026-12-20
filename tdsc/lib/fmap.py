@@ -254,14 +254,14 @@ def block_stride(name):
     return 2 if name in ("layer2.0", "layer3.0") else 1
 
 
-def quantise_resnet20_fmap(model, w_bits, a_bits, calib_images, normalise=None):
-    """Quantise ResNet-20 with the requantisation scalars calibrated on real
+def quantise_resnet_fmap(model, w_bits, a_bits, calib_images, normalise=None):
+    """Quantise a CIFAR ResNet with requantisation calibrated on real
     feature maps (the same weight scales as the single-patch quantiser; only the
     activation statistics, hence the eta and the biases, differ)."""
-    from .resnet20 import resnet20_float_params, fold_input_normalisation, IntResNet20
+    from .resnet20 import resnet_float_params, fold_input_normalisation, IntResNet20
     A = 2 ** a_bits - 1
     qmax = 2 ** (w_bits - 1) - 1
-    fp = resnet20_float_params(model)
+    fp = resnet_float_params(model)
     if normalise is not None:
         fp = fold_input_normalisation(fp, normalise[0], normalise[1])
     s_in = 1.0 / A
@@ -340,6 +340,123 @@ def quantise_resnet20_fmap(model, w_bits, a_bits, calib_images, normalise=None):
     return net, info
 
 
+def quantise_resnet20_fmap(model, w_bits, a_bits, calib_images, normalise=None):
+    """Backward-compatible ResNet-20 feature-map quantiser."""
+    return quantise_resnet_fmap(model, w_bits, a_bits, calib_images, normalise)
+
+
+def accumulator_range_report(net):
+    """Exact worst-case signed ranges for every simulator affine layer.
+
+    Inputs to each affine map independently range over the public activation
+    alphabet ``0..A``.  Residual rounds combine the main and shortcut matrices
+    before evaluating the row bounds.
+    """
+    A = int(net.A)
+    rows = []
+
+    def add(name, matrices, bias):
+        flat = np.concatenate(
+            [np.asarray(matrix, dtype=np.int64).reshape(matrix.shape[0], -1)
+             for matrix in matrices], axis=1)
+        bias = np.asarray(bias, dtype=np.int64)
+        lower = bias + A * np.minimum(flat, 0).sum(axis=1)
+        upper = bias + A * np.maximum(flat, 0).sum(axis=1)
+        absmax = np.maximum(np.abs(lower), np.abs(upper))
+        rows.append({
+            "layer": name,
+            "row_lower": lower,
+            "row_upper": upper,
+            "absmax": int(absmax.max()) if absmax.size else 0,
+            "minimum_signed_bits": (
+                int(absmax.max()).bit_length() + 1 if absmax.size else 1),
+        })
+
+    add("conv1", [net.stem["W"]], net.stem["b"])
+    for block in net.blocks:
+        add(block["name"] + ".conv1", [block["W1"]], block["b1"])
+        add(block["name"] + ".conv2+shortcut",
+            [block["W2"], block["S"]], block["b2"] + block["bs"])
+    add("fc", [net.fc["W"]], net.fc["b"])
+    global_absmax = max(item["absmax"] for item in rows)
+    return {
+        "activation_max": A,
+        "layers": rows,
+        "global_absmax": int(global_absmax),
+        "minimum_signed_bits": int(global_absmax).bit_length() + 1,
+    }
+
+
+def project_accumulator_rows(net, accumulator_bits):
+    """Project integer rows so every simulator accumulator fits signed P bits.
+
+    The projection is the A2Q row-L1 construction applied after the simulator's
+    per-tensor weight quantisation and bias/requantisation conversion.  Positive
+    and negative row masses are bounded separately, which is exact for unsigned
+    activations.  It modifies only integer affine coefficients, not attack code.
+    """
+    import copy
+
+    projected = copy.deepcopy(net)
+    A = int(projected.A)
+    limit = (1 << (int(accumulator_bits) - 1)) - 1
+    changes = []
+
+    def project(name, matrices, bias_arrays):
+        bias = sum(np.asarray(value, dtype=np.int64) for value in bias_arrays)
+        stacked = np.concatenate(
+            [np.asarray(matrix, dtype=np.int64).reshape(matrix.shape[0], -1)
+             for matrix in matrices], axis=1)
+        original = stacked.copy()
+        target_bias = np.clip(bias, -limit, limit).astype(np.int64)
+        for row in range(stacked.shape[0]):
+            positive = int(np.maximum(stacked[row], 0).sum())
+            negative = int((-np.minimum(stacked[row], 0)).sum())
+            scales = [1.0]
+            if positive:
+                scales.append(max(0.0, (limit - int(target_bias[row])) /
+                                  float(A * positive)))
+            if negative:
+                scales.append(max(0.0, (limit + int(target_bias[row])) /
+                                  float(A * negative)))
+            scale = min(scales)
+            if scale < 1.0:
+                stacked[row] = np.trunc(stacked[row] * scale).astype(np.int64)
+        cursor = 0
+        for matrix in matrices:
+            width = int(np.prod(matrix.shape[1:]))
+            matrix[...] = stacked[:, cursor:cursor + width].reshape(matrix.shape)
+            cursor += width
+        bias_arrays[0][...] = target_bias
+        for extra in bias_arrays[1:]:
+            extra[...] = 0
+        changes.append({
+            "layer": name,
+            "coefficients_changed": int(np.count_nonzero(stacked - original)),
+            "bias_entries_changed": int(np.count_nonzero(target_bias - bias)),
+        })
+
+    project("conv1", [projected.stem["W"]], [projected.stem["b"]])
+    for block in projected.blocks:
+        project(block["name"] + ".conv1", [block["W1"]], [block["b1"]])
+        project(block["name"] + ".conv2+shortcut",
+                [block["W2"], block["S"]], [block["b2"], block["bs"]])
+    project("fc", [projected.fc["W"]], [projected.fc["b"]])
+    report = accumulator_range_report(projected)
+    report.update({
+        "accumulator_bits": int(accumulator_bits),
+        "signed_limit": int(limit),
+        "overflow_count": int(sum(
+            np.count_nonzero((item["row_lower"] < -limit) |
+                             (item["row_upper"] > limit))
+            for item in report["layers"])),
+        "projection_changes": changes,
+    })
+    if report["global_absmax"] > limit or report["overflow_count"]:
+        raise AssertionError("accumulator row projection failed")
+    return projected, report
+
+
 def forward_fmap(net, X, batch=200):
     """Real convolutional forward pass of an IntResNet20 on images in [0,1]."""
     A = net.A
@@ -396,6 +513,68 @@ def forward_fmap_batched(net, X, batch=16):
     if not outs:
         return np.empty((0, net.fc["W"].shape[0]), dtype=np.int64)
     return np.concatenate(outs).astype(np.int64)
+
+
+def forward_fmap_arithmetic_report(net, X, accumulator_bits, batch=16):
+    """Run the integer simulator and record actual affine ranges on ``X``."""
+    limit = (1 << (int(accumulator_bits) - 1)) - 1
+    ranges = {}
+
+    def observe(name, values):
+        values = np.asarray(values, dtype=np.int64)
+        minimum = int(values.min())
+        maximum = int(values.max())
+        item = ranges.setdefault(name, {"minimum": minimum, "maximum": maximum})
+        item["minimum"] = min(item["minimum"], minimum)
+        item["maximum"] = max(item["maximum"], maximum)
+
+    A = int(net.A)
+    X = np.asarray(X)
+    for start in range(0, len(X), int(batch)):
+        a = np.clip(np.rint(np.asarray(
+            X[start:start + batch], dtype=np.float64) * A), 0, A).astype(np.int64)
+        u = conv_int_batch(a, net.stem["W"], net.stem["b"], 1, 3)
+        observe("conv1", u)
+        a = np.clip(np.rint(np.maximum(u, 0) / net.stem["eta"]),
+                    0, A).astype(np.int64)
+        for block in net.blocks:
+            stride = block.get("stride", block_stride(block["name"]))
+            u1 = conv_int_batch(a, block["W1"], block["b1"], stride, 3)
+            observe(block["name"] + ".conv1", u1)
+            a1 = np.clip(np.rint(np.maximum(u1, 0) / block["eta1"]),
+                         0, A).astype(np.int64)
+            u = (conv_int_batch(a1, block["W2"], block["b2"], 1, 3)
+                 + conv_int_batch(a, block["S"], block["bs"], stride, 1))
+            observe(block["name"] + ".conv2+shortcut", u)
+            a = np.clip(np.rint(np.maximum(u, 0) / block["eta"]),
+                        0, A).astype(np.int64)
+        pooled = np.rint(a.mean(axis=(2, 3))).astype(np.int64)
+        logits = pooled @ net.fc["W"].T + net.fc["b"]
+        observe("fc", logits)
+    overflow_count = 0
+    for item in ranges.values():
+        item["minimum_signed_bits"] = signed_bits_for_range(
+            item["minimum"], item["maximum"])
+        item["overflow"] = bool(
+            item["minimum"] < -limit or item["maximum"] > limit)
+        overflow_count += int(item["overflow"])
+    return {
+        "accumulator_bits": int(accumulator_bits),
+        "signed_limit": int(limit),
+        "images": int(len(X)),
+        "layers": ranges,
+        "minimum_signed_bits": max(
+            item["minimum_signed_bits"] for item in ranges.values()),
+        "overflow_count": int(overflow_count),
+    }
+
+
+def signed_bits_for_range(minimum, maximum):
+    bits = 1
+    minimum, maximum = int(minimum), int(maximum)
+    while minimum < -(1 << (bits - 1)) or maximum > (1 << (bits - 1)) - 1:
+        bits += 1
+    return bits
 
 
 def forward_fmap_parallel(net, X, workers=4):

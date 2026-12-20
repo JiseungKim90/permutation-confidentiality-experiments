@@ -24,6 +24,67 @@ INPUTS = {
         "url": "https://www.cs.toronto.edu/~kriz/cifar-10-python.tar.gz",
         "sha256": "6d958be074577803d12ecdefd02955f39262c83c16fe9348329d7fe0b5c001ce",
     },
+    "cifar100": {
+        "filename": "cifar-100-python.tar.gz",
+        "url": "https://www.cs.toronto.edu/~kriz/cifar-100-python.tar.gz",
+        "sha256": "85cd44d02ba6437773c5bbd22e183051d648de2e7d6b014e1ef29b855ba677a7",
+    },
+    "cifar10_resnet32": {
+        "filename": "cifar10_resnet32.pt",
+        "url": (
+            "https://github.com/chenyaofo/pytorch-cifar-models/releases/"
+            "download/resnet/cifar10_resnet32-ef93fc4d.pt"
+        ),
+        "sha256": "ef93fc4d3ea83c08d75bfd6fc31af56047cfa241608c9ba3a1f6dc11cca20dd9",
+    },
+    "cifar10_resnet44": {
+        "filename": "cifar10_resnet44.pt",
+        "url": (
+            "https://github.com/chenyaofo/pytorch-cifar-models/releases/"
+            "download/resnet/cifar10_resnet44-2a3cabcb.pt"
+        ),
+        "sha256": "2a3cabcbd9a591071cab99c0bcb6aa4f9baf3f73a43e6c2f67aa3ac18342388d",
+    },
+    "cifar10_resnet56": {
+        "filename": "cifar10_resnet56.pt",
+        "url": (
+            "https://github.com/chenyaofo/pytorch-cifar-models/releases/"
+            "download/resnet/cifar10_resnet56-187c023a.pt"
+        ),
+        "sha256": "187c023aee0c9cf3093a682d9447a538cbaf5489f7ae78a7df4edf2246ce380b",
+    },
+    "cifar100_resnet20": {
+        "filename": "cifar100_resnet20.pt",
+        "url": (
+            "https://github.com/chenyaofo/pytorch-cifar-models/releases/"
+            "download/resnet/cifar100_resnet20-23dac2f1.pt"
+        ),
+        "sha256": "23dac2f1bc53fd65b9fd0bd30a46f91ab39fa16505430cc7999662237598209d",
+    },
+    "cifar100_resnet32": {
+        "filename": "cifar100_resnet32.pt",
+        "url": (
+            "https://github.com/chenyaofo/pytorch-cifar-models/releases/"
+            "download/resnet/cifar100_resnet32-84213ce6.pt"
+        ),
+        "sha256": "84213ce69c556d1e3b983dc13d154a92d4132113592eae55215a656f62bfb896",
+    },
+    "cifar100_resnet44": {
+        "filename": "cifar100_resnet44.pt",
+        "url": (
+            "https://github.com/chenyaofo/pytorch-cifar-models/releases/"
+            "download/resnet/cifar100_resnet44-ffe32858.pt"
+        ),
+        "sha256": "ffe32858c8e3c3b92ab8cb7b928dc7145f904991734f25f3718c9e080f06f2dc",
+    },
+    "cifar100_resnet56": {
+        "filename": "cifar100_resnet56.pt",
+        "url": (
+            "https://github.com/chenyaofo/pytorch-cifar-models/releases/"
+            "download/resnet/cifar100_resnet56-f2eff4c8.pt"
+        ),
+        "sha256": "f2eff4c8461ca1e0d39af83a65f7243bf7d29ec421efee3064bcee93a3caaa73",
+    },
 }
 
 
@@ -77,7 +138,7 @@ def download(name, spec, data_dir, force=False):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
-    parser.add_argument("--only", choices=("all", "model", "cifar"), default="all")
+    parser.add_argument("--only", choices=("all",) + tuple(INPUTS), default="all")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
     args.data_dir.mkdir(parents=True, exist_ok=True)

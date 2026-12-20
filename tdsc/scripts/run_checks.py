@@ -3,6 +3,7 @@
 
 import compileall
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def run(relative, *arguments):
     command = [sys.executable, str(ROOT / relative)] + list(arguments)
-    completed = subprocess.run(command, cwd=str(ROOT), check=False)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(ROOT), str(ROOT / "scripts")])
+    completed = subprocess.run(command, cwd=str(ROOT), env=env, check=False)
     if completed.returncode:
         raise RuntimeError("command failed (%d): %r" % (completed.returncode, command))
     return command
@@ -40,6 +43,10 @@ def main():
         run("scripts/test_affine_graph_semantics.py"),
         run("scripts/test_inference_evidence.py"),
     ]
+    commands.extend(
+        run("scripts/%s" % path.name)
+        for path in sorted((ROOT / "scripts").glob("test_*.py"))
+        if path.name not in {command[1].rsplit("/", 1)[-1] for command in commands})
     with tempfile.TemporaryDirectory(prefix="p050-finite-smoke-") as directory:
         output = Path(directory) / "result.json"
         commands.append(run(
